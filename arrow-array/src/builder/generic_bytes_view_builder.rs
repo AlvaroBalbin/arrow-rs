@@ -88,6 +88,11 @@ pub struct GenericByteViewBuilder<T: ByteViewType + ?Sized> {
     /// map `<string hash> -> <index to the views>`
     string_tracker: Option<(HashTable<usize>, ahash::RandomState)>,
     max_deduplication_len: Option<u32>,
+    /// The data buffers and starting offset in `completed` of the array most
+    /// recently appended with [`Self::append_array`], so a source array that is
+    /// appended multiple times in a row (e.g. a join build side that is not
+    /// garbage collected) does not have its buffers duplicated in `completed`.
+    last_appended_buffers: Option<(Arc<[Buffer]>, u32)>,
     phantom: PhantomData<T>,
 }
 
@@ -109,6 +114,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
             },
             string_tracker: None,
             max_deduplication_len: None,
+            last_appended_buffers: None,
             phantom: Default::default(),
         }
     }
@@ -228,9 +234,26 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
         self.flush_in_progress();
         // keep original views if this array is the first to be added or if there are no data buffers (all inline views)
         let keep_views = self.completed.is_empty() || array.data_buffers().is_empty();
-        let starting_buffer = self.completed.len() as u32;
 
-        self.completed.extend(array.data_buffers().iter().cloned());
+        // If the same source array's buffers were just appended (e.g. it is
+        // appended multiple times in a row), reuse that offset instead of
+        // duplicating the buffers in `completed`.
+        let reused_offset = self
+            .last_appended_buffers
+            .as_ref()
+            .filter(|(buffers, _)| Arc::ptr_eq(buffers, array.data_buffers()))
+            .map(|(_, offset)| *offset);
+
+        let starting_buffer = match reused_offset {
+            Some(offset) => offset,
+            None => {
+                let starting_buffer = self.completed.len() as u32;
+                self.completed.extend(array.data_buffers().iter().cloned());
+                self.last_appended_buffers =
+                    Some((Arc::clone(array.data_buffers()), starting_buffer));
+                starting_buffer
+            }
+        };
 
         if keep_views {
             self.views_buffer.extend_from_slice(array.views());
@@ -494,6 +517,7 @@ impl<T: ByteViewType + ?Sized> GenericByteViewBuilder<T> {
     pub fn finish(&mut self) -> GenericByteViewArray<T> {
         self.flush_in_progress();
         let completed = std::mem::take(&mut self.completed);
+        self.last_appended_buffers = None;
         let nulls = self.null_buffer_builder.finish();
         if let Some((ht, _)) = self.string_tracker.as_mut() {
             ht.clear();
@@ -1008,5 +1032,28 @@ mod tests {
         assert_eq!(array.len(), 2);
         assert_eq!(array.value(0), "first");
         assert_eq!(array.value(1), "second");
+    }
+
+    #[test]
+    fn test_append_array_reused_source_does_not_duplicate_buffers() {
+        let long_value = "a value that is definitely longer than 12 bytes";
+        let mut source_builder = StringViewBuilder::new();
+        source_builder.append_value(long_value);
+        let source = source_builder.finish();
+        assert_eq!(source.data_buffers().len(), 1);
+
+        let mut builder = StringViewBuilder::new();
+        builder.append_array(&source);
+        builder.append_array(&source);
+
+        let array = builder.finish();
+        assert_eq!(array.len(), 2);
+        assert_eq!(
+            array.data_buffers().len(),
+            1,
+            "appending the same source array twice should reuse its buffer, not duplicate it"
+        );
+        assert_eq!(array.value(0), long_value);
+        assert_eq!(array.value(1), long_value);
     }
 }

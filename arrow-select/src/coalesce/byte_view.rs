@@ -58,6 +58,11 @@ pub(crate) struct InProgressByteViewArray<B: ByteViewType> {
     completed_buffers_size: usize,
     /// The size in bytes from [`Self::source`] that it is being used in [`Self::completed`]
     size_of_completed_buffers_from_current_source: usize,
+    /// The index into [`Self::completed`] at which [`Self::source`]'s buffers were
+    /// appended, if they have been appended already. This avoids appending the
+    /// same source's buffers again for each `copy_rows` call made while the
+    /// source is not gc'd, e.g. when it is split across multiple output batches.
+    current_source_buffer_offset: Option<u32>,
 }
 
 struct Source {
@@ -95,6 +100,7 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
             completed: vec![],
             completed_buffers_size: 0,
             size_of_completed_buffers_from_current_source: 0,
+            current_source_buffer_offset: None,
             buffer_source,
             _phantom: PhantomData,
         }
@@ -186,16 +192,28 @@ impl<B: ByteViewType> InProgressByteViewArray<B> {
             self.completed.push(buffer);
         }
 
-        let buffers_size = buffers.iter().map(|b| b.capacity()).sum::<usize>();
-        if !is_reused {
-            self.completed_buffers_size += buffers_size;
-        } else if self.size_of_completed_buffers_from_current_source == 0 {
-            // Don't double count buffers size if already counted that
-            self.size_of_completed_buffers_from_current_source += buffers_size;
-        }
+        // If this is the same source's buffers we already appended (e.g. this
+        // source is split across multiple `copy_rows` calls), reuse the offset
+        // instead of appending the buffers again.
+        let starting_buffer = if is_reused && let Some(offset) = self.current_source_buffer_offset {
+            offset
+        } else {
+            let buffers_size = buffers.iter().map(|b| b.capacity()).sum::<usize>();
+            if !is_reused {
+                self.completed_buffers_size += buffers_size;
+            } else if self.size_of_completed_buffers_from_current_source == 0 {
+                // Don't double count buffers size if already counted that
+                self.size_of_completed_buffers_from_current_source += buffers_size;
+            }
 
-        let starting_buffer: u32 = self.completed.len().try_into().expect("too many buffers");
-        self.completed.extend_from_slice(buffers);
+            let starting_buffer: u32 = self.completed.len().try_into().expect("too many buffers");
+            self.completed.extend_from_slice(buffers);
+
+            if is_reused {
+                self.current_source_buffer_offset = Some(starting_buffer);
+            }
+            starting_buffer
+        };
 
         if starting_buffer == 0 {
             // If there are no buffers, we can just use the views as is
@@ -361,6 +379,7 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         // If used values from source, add only the size that was used
         self.completed_buffers_size += self.size_of_completed_buffers_from_current_source;
         self.size_of_completed_buffers_from_current_source = 0;
+        self.current_source_buffer_offset = None;
 
         self.source = source.map(|array| {
             let s = array.as_byte_view::<B>();
@@ -498,6 +517,7 @@ impl<B: ByteViewType> InProgressArray for InProgressByteViewArray<B> {
         // Not reusing anything since we took all complete
         self.size_of_completed_buffers_from_current_source = 0;
         self.completed_buffers_size = 0;
+        self.current_source_buffer_offset = None;
 
         // Safety: we created valid views and buffers above and the
         // input arrays had value data and nulls
@@ -666,6 +686,31 @@ mod tests {
         assert!(!array.data_buffers().is_empty());
         let buffer_capacity = array.data_buffers().iter().map(|b| b.capacity()).sum();
         (array, buffer_capacity)
+    }
+
+    #[test]
+    fn test_copy_rows_reused_source_does_not_duplicate_buffers() {
+        let (array, _buffer_capacity) = non_inline_array(64);
+        let source_buffer_count = array.data_buffers().len();
+        let source: ArrayRef = Arc::new(array);
+
+        let mut in_progress = InProgressByteViewArray::<BinaryViewType>::new(64);
+        in_progress.set_source(Some(Arc::clone(&source)));
+
+        // Split into multiple copy_rows calls from the same (non-gc'd) source,
+        // as happens when a source array spans an output batch boundary.
+        in_progress.copy_rows(0, 60).unwrap();
+        in_progress.copy_rows(60, 4).unwrap();
+
+        let output = in_progress.finish().unwrap();
+        let output = output.as_binary_view();
+
+        assert_eq!(output.len(), 64);
+        assert_eq!(
+            output.data_buffers().len(),
+            source_buffer_count,
+            "expected the source's buffers to be appended once, not once per copy_rows call"
+        );
     }
 
     #[test]
